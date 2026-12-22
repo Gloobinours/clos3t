@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target/
+
+# Local application data
+/clos3t-data/
+/data/
+
+# Local configuration (may contain credentials)
+/clos3t.toml
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+/logs/
+
+# Editor and IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# Rust backup files
+**/*.rs.bk
