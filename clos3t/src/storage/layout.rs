@@ -13,8 +13,8 @@ pub struct ObjectPaths {
     /// SHA-256 id for the object
     pub id: String,
 
-    /// Path to the object's binary data
-    pub data: PathBuf,
+    /// Directory containing this object's data generations
+    pub object_dir: PathBuf,
 
     /// Path to the object's JSON metadata
     pub metadata: PathBuf,
@@ -33,11 +33,7 @@ impl ObjectLayout {
         let id = Self::object_id(bucket, key);
         let prefix = &id[..2];
 
-        let data = self
-            .data_dir
-            .join("objects")
-            .join(prefix)
-            .join(format!("{id}.bin"));
+        let object_dir = self.data_dir.join("objects").join(prefix).join(&id);
 
         let metadata = self
             .data_dir
@@ -45,7 +41,16 @@ impl ObjectLayout {
             .join(prefix)
             .join(format!("{id}.json"));
 
-        ObjectPaths { id, data, metadata }
+        ObjectPaths {
+            id,
+            object_dir,
+            metadata,
+        }
+    }
+
+    /// Calculates the data path for a specific version id.
+    pub fn version_path(&self, paths: &ObjectPaths, version_id: &str) -> PathBuf {
+        paths.object_dir.join(format!("{version_id}.bin"))
     }
 
     /// Generates a SHA-256 id for the object.
@@ -102,8 +107,8 @@ mod test {
         let prefix = &paths.id[..2];
 
         assert_eq!(
-            paths.data,
-            PathBuf::from(format!("./clos3t-data/objects/{prefix}/{}.bin", paths.id))
+            paths.object_dir,
+            PathBuf::from(format!("./clos3t-data/objects/{prefix}/{}", paths.id))
         );
 
         assert_eq!(
@@ -118,7 +123,22 @@ mod test {
 
         let paths = layout.paths_for("photos", "../../somewhere/secret.txt");
 
-        assert!(!paths.data.to_string_lossy().contains("secret.txt"));
-        assert!(!paths.data.to_string_lossy().contains("somewhere"));
+        assert!(!paths.object_dir.to_string_lossy().contains("secret.txt"));
+        assert!(!paths.object_dir.to_string_lossy().contains("somewhere"));
+    }
+
+    #[test]
+    fn generation_paths_are_unique() {
+        let layout = ObjectLayout::new("./clos3t-data");
+
+        let paths = layout.paths_for("photos", "vacation.jpg");
+
+        let generation_a = layout.version_path(&paths, "generation-a");
+
+        let generation_b = layout.version_path(&paths, "generation-b");
+
+        assert_ne!(generation_a, generation_b);
+        assert_eq!(generation_a.file_name().unwrap(), "generation-a.bin");
+        assert_eq!(generation_b.file_name().unwrap(), "generation-b.bin");
     }
 }

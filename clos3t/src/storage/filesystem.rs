@@ -1,9 +1,11 @@
 use crate::storage::layout::ObjectLayout;
 use crate::storage::metadata::ObjectMetadata;
+use ::uuid::Uuid;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -69,6 +71,7 @@ fn remove_if_exists(path: &std::path::Path) -> io::Result<()> {
 /// File system object storage
 pub struct FilesystemStorage {
     layout: ObjectLayout,
+    write_lock: Mutex<()>,
 }
 
 impl FilesystemStorage {
@@ -81,11 +84,19 @@ impl FilesystemStorage {
 
         let layout = ObjectLayout::new(&data_dir);
 
-        Ok(Self { layout })
+        Ok(Self {
+            layout,
+            write_lock: Mutex::new(()),
+        })
     }
 
     /// Stores an object's data and metadata.
     pub fn put_object(&self, metadata: &ObjectMetadata, data: &[u8]) -> io::Result<()> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| io::Error::other("Storage write lock is poisoned"));
+
         if metadata.size != data.len() as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -93,12 +104,22 @@ impl FilesystemStorage {
             ));
         }
 
+        // Generate a new uuid for that specific upload
+        let version_id = Uuid::new_v4();
+
+        let mut new_metadata = metadata.clone();
+        new_metadata.version_id = version_id;
+
         let paths = self.layout.paths_for(&metadata.bucket, &metadata.key);
 
-        // Convert the metadata structure into JSON bytes
-        let metadata_json = serde_json::to_vec_pretty(metadata).map_err(io::Error::other)?;
+        // Calculate the physical path for this generation
+        let data_paths = self.layout.version_path(&paths, &version_id.to_string());
 
-        write_atomic(&paths.data, data)?;
+        // Convert the metadata structure into JSON bytes
+        let metadata_json = serde_json::to_vec_pretty(&new_metadata).map_err(io::Error::other)?;
+
+        // Publish the data before publishing the metadata
+        write_atomic(&data_paths, data)?;
         write_atomic(&paths.metadata, &metadata_json)?;
 
         Ok(())
@@ -108,11 +129,13 @@ impl FilesystemStorage {
     pub fn get_object(&self, bucket: &str, key: &str) -> io::Result<(ObjectMetadata, Vec<u8>)> {
         let paths = self.layout.paths_for(bucket, key);
 
+        // First read the currently active metadata
         let metadata_json = fs::read(&paths.metadata)?;
 
         let metadata: ObjectMetadata =
             serde_json::from_slice(&metadata_json).map_err(io::Error::other)?;
 
+        // Make sure that the metadata is the correct one
         if metadata.bucket != bucket || metadata.key != key {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -120,8 +143,14 @@ impl FilesystemStorage {
             ));
         }
 
-        let data = fs::read(&paths.data)?;
+        // Find the data file referenced by the metadata
+        let data_path = self
+            .layout
+            .version_path(&paths, &metadata.version_id.to_string());
 
+        let data = fs::read(&data_path)?;
+
+        // Verify the size
         if metadata.size != data.len() as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -134,9 +163,21 @@ impl FilesystemStorage {
 
     /// Deletes and object and its metadata.
     pub fn delete_object(&self, bucket: &str, key: &str) -> io::Result<()> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| io::Error::other("Storage write lock is poisoned"));
+
         let paths = self.layout.paths_for(bucket, key);
 
-        remove_if_exists(&paths.data)?;
+        // When a reader has already loaded the metadata and is about to open its generation file.
+        // If we delete that file right away, we could interfere with the reader.
+        // By removing the metadata first and keeping old generations,
+        // we avoid that particular race.
+
+        // TODO: introduce safe garbage collection.
+
+        // Removing the metadata makes the object logically absent
         remove_if_exists(&paths.metadata)?;
 
         Ok(())
@@ -148,12 +189,17 @@ mod tests {
     use super::*;
     use crate::storage::metadata::CURRENT_METADATA_VERSION;
     use chrono::Utc;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const TEST_VERSION_ID: uuid::Uuid = uuid::uuid!("56193f33-5986-4a90-a2fb-e6429de066fe");
 
     fn create_test_metadata() -> ObjectMetadata {
         ObjectMetadata {
             format_version: CURRENT_METADATA_VERSION,
             bucket: "photos".to_string(),
             key: "beach.jpg".to_string(),
+            version_id: TEST_VERSION_ID,
             size: 11,
             etag: "test-etag".to_string(),
             content_type: Some("image/jpeg".to_string()),
@@ -174,7 +220,17 @@ mod tests {
 
         let (restored_metadata, restored_data) = storage.get_object("photos", "beach.jpg").unwrap();
 
-        assert_eq!(restored_metadata, metadata);
+        // Check the original object info.
+        assert_eq!(restored_metadata.bucket, metadata.bucket);
+        assert_eq!(restored_metadata.key, metadata.key);
+        assert_eq!(restored_metadata.size, metadata.size);
+        assert_eq!(restored_metadata.etag, metadata.etag);
+        assert_eq!(restored_metadata.content_type, metadata.content_type);
+        assert_eq!(restored_metadata.user_metadata, metadata.user_metadata);
+
+        // Check that a new version ID was generated.
+        assert_ne!(restored_metadata.version_id, metadata.version_id);
+
         assert_eq!(restored_data, data);
     }
 
@@ -217,5 +273,200 @@ mod tests {
                 .delete_object("photos", "does-not-exist.jpg")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn concurrent_writes_preserve_a_consistent_object() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(temp_dir.path()).unwrap());
+
+        let barrier = Arc::new(Barrier::new(3));
+
+        let data_a = b"payload from writer A".to_vec();
+        let mut metadata_a = create_test_metadata();
+        metadata_a.size = data_a.len() as u64;
+        metadata_a.etag = "writer-a".to_string();
+
+        let data_b = b"payload from writer B".to_vec();
+        let mut metadata_b = create_test_metadata();
+        metadata_b.size = data_b.len() as u64;
+        metadata_b.etag = "writer-b".to_string();
+
+        let storage_a = Arc::clone(&storage);
+        let barrier_a = Arc::clone(&barrier);
+        let thread_data_a = data_a.clone();
+
+        let writer_a = thread::spawn(move || {
+            barrier_a.wait();
+            storage_a.put_object(&metadata_a, &thread_data_a).unwrap();
+        });
+
+        let storage_b = Arc::clone(&storage);
+        let barrier_b = Arc::clone(&barrier);
+        let thread_data_b = data_b.clone();
+
+        let writer_b = thread::spawn(move || {
+            barrier_b.wait();
+            storage_b.put_object(&metadata_b, &thread_data_b).unwrap();
+        });
+
+        // Release both writers at approximately the same time.
+        barrier.wait();
+
+        writer_a.join().unwrap();
+        writer_b.join().unwrap();
+
+        let (restored_metadata, restored_data) = storage.get_object("photos", "beach.jpg").unwrap();
+
+        // The final object must belong entirely to one writer.
+        let writer_a_won = restored_metadata.etag == "writer-a" && restored_data == data_a;
+
+        let writer_b_won = restored_metadata.etag == "writer-b" && restored_data == data_b;
+
+        assert!(
+            writer_a_won || writer_b_won,
+            "Final object contains inconsistent metadata or data"
+        );
+    }
+
+    #[test]
+    fn concurrent_write_and_delete_leave_a_valid_object_state() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(temp_dir.path()).unwrap());
+
+        // Create an initial object.
+        let initial_data = b"initial object";
+        let mut initial_metadata = create_test_metadata();
+        initial_metadata.size = initial_data.len() as u64;
+
+        storage.put_object(&initial_metadata, initial_data).unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+
+        let new_data = b"new object from writer".to_vec();
+        let mut new_metadata = create_test_metadata();
+        new_metadata.size = new_data.len() as u64;
+        new_metadata.etag = "new-version".to_string();
+
+        let storage_writer = Arc::clone(&storage);
+        let barrier_writer = Arc::clone(&barrier);
+        let thread_new_data = new_data.clone();
+
+        let writer = thread::spawn(move || {
+            barrier_writer.wait();
+
+            storage_writer
+                .put_object(&new_metadata, &thread_new_data)
+                .unwrap();
+        });
+
+        let storage_deleter = Arc::clone(&storage);
+        let barrier_deleter = Arc::clone(&barrier);
+
+        let deleter = thread::spawn(move || {
+            barrier_deleter.wait();
+
+            storage_deleter
+                .delete_object("photos", "beach.jpg")
+                .unwrap();
+        });
+
+        barrier.wait();
+
+        writer.join().unwrap();
+        deleter.join().unwrap();
+
+        // Either the write or the delete must have happened last.
+        match storage.get_object("photos", "beach.jpg") {
+            Ok((metadata, data)) => {
+                assert_eq!(metadata.etag, "new-version");
+                assert_eq!(data, new_data);
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_reads_remain_consistent_during_overwrites() {
+        const READER_COUNT: usize = 4;
+        const WRITE_COUNT: usize = 50;
+        const READ_COUNT: usize = 100;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(temp_dir.path()).unwrap());
+
+        // Create the initial object.
+        let initial_data = b"payload-0".to_vec();
+        let mut initial_metadata = create_test_metadata();
+        initial_metadata.size = initial_data.len() as u64;
+        initial_metadata.etag = "version-0".to_string();
+
+        storage
+            .put_object(&initial_metadata, &initial_data)
+            .unwrap();
+
+        // Four readers, one writer, and the main thread.
+        let barrier = Arc::new(Barrier::new(READER_COUNT + 2));
+
+        let mut readers = Vec::new();
+
+        for _ in 0..READER_COUNT {
+            let storage_reader = Arc::clone(&storage);
+            let barrier_reader = Arc::clone(&barrier);
+
+            let reader = thread::spawn(move || {
+                barrier_reader.wait();
+
+                for _ in 0..READ_COUNT {
+                    let (metadata, data) =
+                        storage_reader.get_object("photos", "beach.jpg").unwrap();
+
+                    // Recover the version number from the ETag.
+                    let version = metadata
+                        .etag
+                        .strip_prefix("version-")
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+
+                    // Reconstruct the expected payload.
+                    let expected_data = format!("payload-{version}").into_bytes();
+
+                    assert_eq!(data, expected_data);
+                    assert_eq!(metadata.size, data.len() as u64);
+                }
+            });
+
+            readers.push(reader);
+        }
+
+        // Spawn the writer.
+        let storage_writer = Arc::clone(&storage);
+        let barrier_writer = Arc::clone(&barrier);
+
+        let writer = thread::spawn(move || {
+            barrier_writer.wait();
+
+            for version in 1..=WRITE_COUNT {
+                let data = format!("payload-{version}").into_bytes();
+
+                let mut metadata = create_test_metadata();
+                metadata.size = data.len() as u64;
+                metadata.etag = format!("version-{version}");
+
+                storage_writer.put_object(&metadata, &data).unwrap();
+            }
+        });
+
+        // Start all readers and the writer.
+        barrier.wait();
+
+        writer.join().unwrap();
+
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
 }

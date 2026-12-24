@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const CURRENT_METADATA_VERSION: u32 = 1;
 
@@ -15,6 +16,9 @@ pub struct ObjectMetadata {
 
     /// Object key
     pub key: String,
+
+    /// Unique id for the stored data generation
+    pub version_id: Uuid,
 
     /// Size of the object in bytes.
     pub size: u64,
@@ -43,6 +47,7 @@ mod tests {
             format_version: CURRENT_METADATA_VERSION,
             bucket: "photos".to_string(),
             key: "vacation/beach.jpg".to_string(),
+            version_id: Uuid::new_v4(),
             size: 1024,
             etag: "example-etag".to_string(),
             content_type: Some("image/jpeg".to_string()),
@@ -69,6 +74,7 @@ mod tests {
             "format_version": 1,
             "bucket": "photos",
             "key": "beach.jpg",
+            "version_id": "56193f33-5986-4a90-a2fb-e6429de066fe",
             "size": 1024,
             "etag": "example-etag",
             "content_type": "image/jpeg",
