@@ -70,6 +70,11 @@ impl ObjectLayout {
 
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
+
+    /// Get the root directory containing the hashed metadata sub-directories.
+    pub fn metadata_root(&self) -> PathBuf {
+        self.data_dir.join("metadata")
+    }
 }
 
 #[cfg(test)]

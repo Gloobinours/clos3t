@@ -1,9 +1,9 @@
 use crate::application::ports::BucketStore;
 use crate::application::ports::error::StorageError;
+use crate::application::validation::validate_bucket_name;
 use crate::storage::layout::ObjectLayout;
 use crate::storage::metadata::ObjectMetadata;
 use ::uuid::Uuid;
-use core::result::Result::Err;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -103,7 +103,7 @@ impl FilesystemStorage {
         let _guard = self
             .write_lock
             .lock()
-            .map_err(|_| io::Error::other("Storage write lock is poisoned"));
+            .map_err(|_| io::Error::other("Storage write lock is poisoned"))?;
 
         if metadata.size != data.len() as u64 {
             return Err(io::Error::new(
@@ -174,7 +174,7 @@ impl FilesystemStorage {
         let _guard = self
             .write_lock
             .lock()
-            .map_err(|_| io::Error::other("Storage write lock is poisoned"));
+            .map_err(|_| io::Error::other("Storage write lock is poisoned"))?;
 
         let paths = self.layout.paths_for(bucket, key);
 
@@ -193,73 +193,109 @@ impl FilesystemStorage {
 }
 
 impl BucketStore for FilesystemStorage {
-    // These methods assume bucket names have already been validated by the application service
-
     fn create_bucket(&self, bucket: &str) -> Result<(), StorageError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| StorageError::InvalidData("Storage write lock is poisoned".to_string()))?;
+        if !validate_bucket_name(bucket) {
+            return Err(StorageError::InvalidData("Invalid bucket name".to_string()));
+        }
+
+        let _guard = self.write_lock.lock().map_err(|_| {
+            StorageError::Backend(Box::new(io::Error::other("Storage write lock is poisoned")))
+        })?;
 
         let bucket_path = self.buckets_dir.join(bucket);
 
-        match fs::create_dir(&bucket_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(StorageError::AlreadyExists)
+        fs::create_dir(&bucket_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                StorageError::AlreadyExists
+            } else {
+                StorageError::Backend(Box::new(error))
             }
+        })?;
 
-            Err(error) => Err(StorageError::Backend(Box::new(error))),
-        }
+        Ok(())
     }
 
     fn bucket_exists(&self, bucket: &str) -> Result<bool, StorageError> {
-        let bucket_path = self.buckets_dir.join(bucket);
-
-        match fs::metadata(bucket_path) {
-            Ok(metadata) => Ok(metadata.is_dir()),
-
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-
-            Err(error) => Err(StorageError::Backend(Box::new(error))),
+        if !validate_bucket_name(bucket) {
+            return Err(StorageError::InvalidData("Invalid bucket name".to_string()));
         }
+
+        Ok(self.buckets_dir.join(bucket).is_dir())
     }
 
     fn delete_bucket(&self, bucket: &str) -> Result<(), StorageError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| StorageError::InvalidData("Storage write lock is poisoned".to_string()));
+        if !validate_bucket_name(bucket) {
+            return Err(StorageError::InvalidData("Invalid bucket name".to_string()));
+        }
+
+        let _guard = self.write_lock.lock().map_err(|_| {
+            StorageError::Backend(Box::new(io::Error::other("Storage write lock is poisoned")))
+        })?;
 
         let bucket_path = self.buckets_dir.join(bucket);
 
-        match fs::remove_dir(&bucket_path) {
-            Ok(()) => Ok(()),
+        if !bucket_path.is_dir() {
+            return Err(StorageError::NotFound);
+        }
 
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(StorageError::NotFound),
+        // This checks metadata records instead of the bucket directory.
+        for prefix_entry in fs::read_dir(self.layout.metadata_root())
+            .map_err(|error| StorageError::Backend(Box::new(error)))?
+        {
+            let prefix_entry =
+                prefix_entry.map_err(|error| StorageError::Backend(Box::new(error)))?;
 
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                Err(StorageError::NotEmpty)
+            if !prefix_entry.path().is_dir() {
+                continue;
             }
 
-            Err(error) => Err(StorageError::Backend(Box::new(error))),
+            for metadata_entry in fs::read_dir(prefix_entry.path())
+                .map_err(|error| StorageError::Backend(Box::new(error)))?
+            {
+                let metadata_entry =
+                    metadata_entry.map_err(|error| StorageError::Backend(Box::new(error)))?;
+
+                if metadata_entry
+                    .path()
+                    .extension()
+                    .is_none_or(|ext| ext != "json")
+                {
+                    continue;
+                }
+
+                let contents = fs::read(metadata_entry.path())
+                    .map_err(|error| StorageError::Backend(Box::new(error)))?;
+
+                let metadata: ObjectMetadata =
+                    serde_json::from_slice(&contents).map_err(|error| {
+                        StorageError::InvalidData(format!(
+                            "Could not read stored object metadata: {error}"
+                        ))
+                    })?;
+
+                if metadata.bucket == bucket {
+                    return Err(StorageError::NotEmpty);
+                }
+            }
         }
+
+        fs::remove_dir(&bucket_path).map_err(|error| StorageError::Backend(Box::new(error)))?;
+
+        Ok(())
     }
 
     fn list_buckets(&self) -> Result<Vec<String>, StorageError> {
-        let entries = fs::read_dir(&self.buckets_dir)
-            .map_err(|error| StorageError::Backend(Box::new(error)))?;
-
         let mut buckets = Vec::new();
 
-        for entry in entries {
+        for entry in fs::read_dir(&self.buckets_dir)
+            .map_err(|error| StorageError::Backend(Box::new(error)))?
+        {
             let entry = entry.map_err(|error| StorageError::Backend(Box::new(error)))?;
 
-            let file_type = entry
+            if entry
                 .file_type()
-                .map_err(|error| StorageError::Backend(Box::new(error)))?;
-
-            if file_type.is_dir()
+                .map_err(|error| StorageError::Backend(Box::new(error)))?
+                .is_dir()
                 && let Some(name) = entry.file_name().to_str()
             {
                 buckets.push(name.to_string());
@@ -576,9 +612,10 @@ mod tests {
 
         storage.create_bucket("photos").unwrap();
 
-        let result = storage.create_bucket("photos");
-
-        assert!(matches!(result, Err(StorageError::AlreadyExists)));
+        assert!(matches!(
+            storage.create_bucket("photos"),
+            Err(StorageError::AlreadyExists)
+        ));
     }
 
     #[test]
@@ -607,19 +644,21 @@ mod tests {
     }
 
     #[test]
-    fn cannot_delete_nonempty_bucket() {
+    fn cannot_delete_bucket_containing_objects() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
 
         storage.create_bucket("photos").unwrap();
 
-        let bucket_path = temp_dir.path().join("buckets").join("photos");
-
-        fs::write(bucket_path.join("marker"), b"not empty").unwrap();
+        let metadata = create_test_metadata();
+        storage.put_object(&metadata, b"hello world").unwrap();
 
         let result = storage.delete_bucket("photos");
 
-        assert!(matches!(result, Err(StorageError::NotEmpty)));
+        assert!(
+            matches!(result, Err(StorageError::NotEmpty)),
+            "Expected NotEmpty, got: {result:?}"
+        );
     }
 
     #[test]
@@ -630,5 +669,59 @@ mod tests {
         let result = storage.delete_bucket("missing");
 
         assert!(matches!(result, Err(StorageError::NotFound)));
+    }
+
+    #[test]
+    fn creates_and_lists_buckets() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        storage.create_bucket("photos").unwrap();
+        storage.create_bucket("documents").unwrap();
+
+        assert!(storage.bucket_exists("photos").unwrap());
+        assert!(storage.bucket_exists("documents").unwrap());
+
+        assert_eq!(
+            storage.list_buckets().unwrap(),
+            vec!["documents".to_string(), "photos".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_bucket_names() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        let result = storage.create_bucket("../photos");
+
+        assert!(matches!(result, Err(StorageError::InvalidData(_))));
+    }
+
+    #[test]
+    fn refuses_to_delete_nonempty_bucket() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        storage.create_bucket("photos").unwrap();
+
+        let metadata = create_test_metadata();
+        storage.put_object(&metadata, b"hello world").unwrap();
+
+        assert!(matches!(
+            storage.delete_bucket("photos"),
+            Err(StorageError::NotEmpty)
+        ));
+    }
+
+    #[test]
+    fn deleting_nonexistent_bucket_returns_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        assert!(matches!(
+            storage.delete_bucket("photos"),
+            Err(StorageError::NotFound)
+        ));
     }
 }
