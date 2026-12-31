@@ -1,5 +1,6 @@
 use crate::application::ports::BucketStore;
 use crate::application::ports::error::StorageError;
+use crate::application::ports::object_store::ObjectStore;
 use crate::application::validation::validate_bucket_name;
 use crate::storage::layout::ObjectLayout;
 use crate::storage::metadata::ObjectMetadata;
@@ -189,6 +190,36 @@ impl FilesystemStorage {
         remove_if_exists(&paths.metadata)?;
 
         Ok(())
+    }
+}
+
+impl ObjectStore for FilesystemStorage {
+    /// Invalid input becomes InvalidData; other errors become Backend
+    fn put(&self, metadata: &ObjectMetadata, data: &[u8]) -> Result<(), StorageError> {
+        self.put_object(metadata, data)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                    StorageError::InvalidData(error.to_string())
+                }
+
+                _ => StorageError::Backend(Box::new(error)),
+            })
+    }
+
+    /// Missing object becomes NotFound; corrupt data becomes InvalidData
+    fn get(&self, bucket: &str, key: &str) -> Result<(ObjectMetadata, Vec<u8>), StorageError> {
+        self.get_object(bucket, key)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => StorageError::NotFound,
+                io::ErrorKind::InvalidData => StorageError::InvalidData(error.to_string()),
+
+                _ => StorageError::Backend(Box::new(error)),
+            })
+    }
+
+    fn delete(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        self.delete_object(bucket, key)
+            .map_err(|error| StorageError::Backend(Box::new(error)))
     }
 }
 
@@ -723,5 +754,63 @@ mod tests {
             storage.delete_bucket("photos"),
             Err(StorageError::NotFound)
         ));
+    }
+
+    #[test]
+    fn object_store_trait_put_and_get_round_trip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        let metadata = create_test_metadata();
+        let data = b"hello world";
+
+        ObjectStore::put(&storage, &metadata, data).unwrap();
+
+        let (retrieved_metadata, retrieved_data) =
+            ObjectStore::get(&storage, "photos", "beach.jpg").unwrap();
+
+        assert_eq!(retrieved_metadata.bucket, metadata.bucket);
+        assert_eq!(retrieved_metadata.key, metadata.key);
+        assert_eq!(retrieved_metadata.size, metadata.size);
+        assert_eq!(retrieved_metadata.etag, metadata.etag);
+        assert_eq!(retrieved_metadata.content_type, metadata.content_type);
+        assert_eq!(retrieved_metadata.last_modified, metadata.last_modified);
+        assert_eq!(retrieved_metadata.user_metadata, metadata.user_metadata);
+        assert_ne!(retrieved_metadata.version_id, metadata.version_id);
+
+        assert_eq!(retrieved_data, data);
+    }
+
+    #[test]
+    fn object_store_trait_get_missing_object_returns_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        let result = ObjectStore::get(&storage, "photos", "missing.jpg");
+
+        assert!(matches!(result, Err(StorageError::NotFound)));
+    }
+
+    #[test]
+    fn object_store_trait_delete_missing_object_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        let result = ObjectStore::delete(&storage, "photos", "missing.jpg");
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn object_store_trait_put_invalid_size_returns_invalid_data() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(temp_dir.path()).unwrap();
+
+        let mut metadata = create_test_metadata();
+        metadata.size = 999;
+
+        let result = ObjectStore::put(&storage, &metadata, b"hello world");
+
+        assert!(matches!(result, Err(StorageError::InvalidData(_))));
     }
 }
