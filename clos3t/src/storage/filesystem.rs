@@ -4,7 +4,6 @@ use crate::application::ports::object_store::ObjectStore;
 use crate::application::validation::validate_bucket_name;
 use crate::storage::layout::ObjectLayout;
 use crate::storage::metadata::ObjectMetadata;
-use ::uuid::Uuid;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -113,16 +112,14 @@ impl FilesystemStorage {
             ));
         }
 
-        // Generate a new uuid for that specific upload
-        let version_id = Uuid::new_v4();
-
-        let mut new_metadata = metadata.clone();
-        new_metadata.version_id = version_id;
+        let new_metadata = metadata.clone();
 
         let paths = self.layout.paths_for(&metadata.bucket, &metadata.key);
 
         // Calculate the physical path for this generation
-        let data_paths = self.layout.version_path(&paths, &version_id.to_string());
+        let data_paths = self
+            .layout
+            .version_path(&paths, &new_metadata.version_id.to_string());
 
         // Convert the metadata structure into JSON bytes
         let metadata_json = serde_json::to_vec_pretty(&new_metadata).map_err(io::Error::other)?;
@@ -346,6 +343,7 @@ mod tests {
     use chrono::Utc;
     use std::sync::{Arc, Barrier};
     use std::thread;
+    use uuid::Uuid;
 
     const TEST_VERSION_ID: uuid::Uuid = uuid::uuid!("56193f33-5986-4a90-a2fb-e6429de066fe");
 
@@ -375,17 +373,7 @@ mod tests {
 
         let (restored_metadata, restored_data) = storage.get_object("photos", "beach.jpg").unwrap();
 
-        // Check the original object info.
-        assert_eq!(restored_metadata.bucket, metadata.bucket);
-        assert_eq!(restored_metadata.key, metadata.key);
-        assert_eq!(restored_metadata.size, metadata.size);
-        assert_eq!(restored_metadata.etag, metadata.etag);
-        assert_eq!(restored_metadata.content_type, metadata.content_type);
-        assert_eq!(restored_metadata.user_metadata, metadata.user_metadata);
-
-        // Check that a new version ID was generated.
-        assert_ne!(restored_metadata.version_id, metadata.version_id);
-
+        assert_eq!(restored_metadata, metadata);
         assert_eq!(restored_data, data);
     }
 
@@ -608,6 +596,7 @@ mod tests {
                 let data = format!("payload-{version}").into_bytes();
 
                 let mut metadata = create_test_metadata();
+                metadata.version_id = Uuid::new_v4();
                 metadata.size = data.len() as u64;
                 metadata.etag = format!("version-{version}");
 
@@ -769,15 +758,7 @@ mod tests {
         let (retrieved_metadata, retrieved_data) =
             ObjectStore::get(&storage, "photos", "beach.jpg").unwrap();
 
-        assert_eq!(retrieved_metadata.bucket, metadata.bucket);
-        assert_eq!(retrieved_metadata.key, metadata.key);
-        assert_eq!(retrieved_metadata.size, metadata.size);
-        assert_eq!(retrieved_metadata.etag, metadata.etag);
-        assert_eq!(retrieved_metadata.content_type, metadata.content_type);
-        assert_eq!(retrieved_metadata.last_modified, metadata.last_modified);
-        assert_eq!(retrieved_metadata.user_metadata, metadata.user_metadata);
-        assert_ne!(retrieved_metadata.version_id, metadata.version_id);
-
+        assert_eq!(retrieved_metadata, metadata);
         assert_eq!(retrieved_data, data);
     }
 
